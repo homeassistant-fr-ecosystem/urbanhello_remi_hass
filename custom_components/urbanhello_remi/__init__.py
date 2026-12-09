@@ -16,7 +16,6 @@ from homeassistant.exceptions import (
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .alarm_store import AlarmIdentityStore
 from .api import RemiAPI, RemiAPIAuthError, RemiAPIError
 from .const import (
     DOMAIN,
@@ -26,6 +25,7 @@ from .const import (
     SERVICE_TRIGGER_ALARM,
     SERVICE_UPDATE_ALARM,
     build_alarm_key,
+    _count_alarm_slugs,
 )
 from .coordinator import RemiCoordinator
 
@@ -41,7 +41,6 @@ class RemiRuntimeData:
     api: RemiAPI
     devices: list[dict[str, Any]]
     coordinators: dict[str, RemiCoordinator]
-    alarm_store: AlarmIdentityStore
 
 
 # RemiConfigEntry type alias (Python 3.12+ syntax would be: type RemiConfigEntry = ConfigEntry[RemiRuntimeData])
@@ -116,10 +115,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemiConfigEntry) -> bool
 
     scan_interval = entry.options.get("scan_interval", 60)
 
-    # Create and load the alarm identity store (P1.9)
-    alarm_store = AlarmIdentityStore(hass, entry.entry_id)
-    await alarm_store.async_load()
-
     devices = []
     coordinators = {}
 
@@ -155,8 +150,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemiConfigEntry) -> bool
         api=api,
         devices=devices,
         coordinators=coordinators,
-        alarm_store=alarm_store,
     )
+
+    # Register alarm services once per domain (first entry wins).
+    if not hass.services.has_service(DOMAIN, SERVICE_CREATE_ALARM):
+        async_register_services(hass)
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
@@ -184,12 +182,13 @@ def _migrate_alarm_unique_ids(
     entry: RemiConfigEntry,
     coordinators: dict[str, RemiCoordinator],
 ) -> None:
-    """Move alarm entities onto stable unique_ids and drop stale duplicates.
+    """Move alarm entities onto stable unique_ids.
 
     Alarm unique_ids used to embed the Parse objectId of the Event, which the
     backend regenerates on every edit. Entities created under a previous
     objectId are re-keyed in place so the user keeps their entity_id, area,
-    custom name and voice exposure; whatever is left over is removed.
+    custom name and voice exposure. We deliberately do not prune leftover
+    entities: a transient partial alarm payload would otherwise wipe live ones.
     """
     registry = er.async_get(hass)
 
@@ -199,14 +198,13 @@ def _migrate_alarm_unique_ids(
     for device_id, coordinator in coordinators.items():
         alarms = (coordinator.data or {}).get("alarms") or {}
         if not alarms:
-            # Never prune from an empty payload: a transient API failure would
-            # otherwise wipe every alarm entity of that device.
             continue
         covered_devices.add(device_id)
+        slug_counts = _count_alarm_slugs(alarms)
 
         for alarm_object_id, alarm_data in alarms.items():
             key = build_alarm_key(
-                alarm_object_id, (alarm_data or {}).get("name"), alarms
+                alarm_object_id, (alarm_data or {}).get("name"), alarms, slug_counts
             )
             for suffix in ("time", "enabled"):
                 expected[f"{device_id}_alarm_{key}_{suffix}"] = (
@@ -222,8 +220,7 @@ def _migrate_alarm_unique_ids(
         if entity.platform == DOMAIN
     }
 
-    # 1. Re-key the entity backing a live alarm, preserving its settings.
-    rekeyed_legacy_ids: set[str] = set()
+    # Re-key the entity backing a live alarm, preserving its settings.
     for new_unique_id, legacy_unique_id in expected.items():
         if new_unique_id == legacy_unique_id or new_unique_id in known:
             continue
@@ -235,25 +232,6 @@ def _migrate_alarm_unique_ids(
         )
         registry.async_update_entity(entity.entity_id, new_unique_id=new_unique_id)
         known[new_unique_id] = known.pop(legacy_unique_id)
-        rekeyed_legacy_ids.add(legacy_unique_id)
-
-    # 2. Drop the leftovers from previous objectIds.
-    # Only prune entities whose legacy objectId was successfully re-keyed this
-    # run. This prevents a partial alarm payload (e.g. transient API failure
-    # returning fewer alarms) from causing live entities to be deleted.
-    for unique_id, entity in list(known.items()):
-        if "_alarm_" not in unique_id or unique_id in expected:
-            continue
-        if unique_id.split("_alarm_", 1)[0] not in covered_devices:
-            continue
-        if unique_id not in rekeyed_legacy_ids:
-            continue
-        _LOGGER.info(
-            "Removing stale alarm entity %s (unique_id %s)",
-            entity.entity_id,
-            unique_id,
-        )
-        registry.async_remove(entity.entity_id)
 
 
 async def _safe_api_call(
@@ -272,9 +250,7 @@ async def _safe_api_call(
         await coordinators[api_device_id].async_request_refresh()
 
 
-def async_register_services(
-    hass: HomeAssistant, entry: RemiConfigEntry
-) -> None:
+def async_register_services(hass: HomeAssistant) -> None:
     """Register services for the Rémi integration."""
 
     def get_api_device_id(ha_device_id: str) -> str | None:
@@ -282,19 +258,32 @@ def async_register_services(
         dev_reg = dr.async_get(hass)
         device = dev_reg.async_get(ha_device_id)
         if not device:
-            return ha_device_id
+            return None
 
         for identifier in device.identifiers:
             if identifier[0] == DOMAIN:
                 return identifier[1]
-        return ha_device_id
+        return None
 
-    api = entry.runtime_data.api
-    coordinators = entry.runtime_data.coordinators
+    def get_apis_for_device(
+        api_device_id: str,
+    ) -> tuple[RemiAPI, dict[str, RemiCoordinator]] | tuple[None, None]:
+        """Find the config entry that owns a device and return its api/coordinators."""
+        for ent in hass.config_entries.async_loaded_entries(DOMAIN):
+            if api_device_id in ent.runtime_data.coordinators:
+                return ent.runtime_data.api, ent.runtime_data.coordinators
+        return None, None
 
     async def handle_create_alarm(call: ServiceCall):
         ha_device_id = next(iter(call.target.device_id))
         api_device_id = get_api_device_id(ha_device_id)
+        if api_device_id is None:
+            msg = f"Device {ha_device_id} not found"
+            raise HomeAssistantError(msg)
+        api, coordinators = get_apis_for_device(api_device_id)
+        if api is None:
+            msg = f"No entry for device {api_device_id}"
+            raise HomeAssistantError(msg)
         alarm_time = call.data["time"]
         kwargs = {k: v for k, v in call.data.items() if k != "time"}
         await _safe_api_call(
@@ -306,6 +295,13 @@ def async_register_services(
     async def handle_delete_alarm(call: ServiceCall):
         ha_device_id = next(iter(call.target.device_id))
         api_device_id = get_api_device_id(ha_device_id)
+        if api_device_id is None:
+            msg = f"Device {ha_device_id} not found"
+            raise HomeAssistantError(msg)
+        api, coordinators = get_apis_for_device(api_device_id)
+        if api is None:
+            msg = f"No entry for device {api_device_id}"
+            raise HomeAssistantError(msg)
         alarm_id = call.data["alarm_id"]
         await _safe_api_call(
             lambda: api.delete_alarm(api_device_id, alarm_id),
@@ -316,6 +312,13 @@ def async_register_services(
     async def handle_update_alarm(call: ServiceCall):
         ha_device_id = next(iter(call.target.device_id))
         api_device_id = get_api_device_id(ha_device_id)
+        if api_device_id is None:
+            msg = f"Device {ha_device_id} not found"
+            raise HomeAssistantError(msg)
+        api, coordinators = get_apis_for_device(api_device_id)
+        if api is None:
+            msg = f"No entry for device {api_device_id}"
+            raise HomeAssistantError(msg)
         alarm_id = call.data["alarm_id"]
         kwargs = {k: v for k, v in call.data.items() if k != "alarm_id"}
         await _safe_api_call(
@@ -327,6 +330,13 @@ def async_register_services(
     async def handle_trigger_alarm(call: ServiceCall):
         ha_device_id = next(iter(call.target.device_id))
         api_device_id = get_api_device_id(ha_device_id)
+        if api_device_id is None:
+            msg = f"Device {ha_device_id} not found"
+            raise HomeAssistantError(msg)
+        api, coordinators = get_apis_for_device(api_device_id)
+        if api is None:
+            msg = f"No entry for device {api_device_id}"
+            raise HomeAssistantError(msg)
         alarm_id = call.data["alarm_id"]
         await _safe_api_call(
             lambda: api.trigger_alarm(api_device_id, alarm_id),
@@ -338,6 +348,13 @@ def async_register_services(
     async def handle_snooze_alarm(call: ServiceCall):
         ha_device_id = next(iter(call.target.device_id))
         api_device_id = get_api_device_id(ha_device_id)
+        if api_device_id is None:
+            msg = f"Device {ha_device_id} not found"
+            raise HomeAssistantError(msg)
+        api, coordinators = get_apis_for_device(api_device_id)
+        if api is None:
+            msg = f"No entry for device {api_device_id}"
+            raise HomeAssistantError(msg)
         alarm_id = call.data["alarm_id"]
         duration = call.data.get("duration", 9)
         await _safe_api_call(
@@ -382,9 +399,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: RemiConfigEntry) -> boo
     if unload_ok:
         # Close the API session
         await entry.runtime_data.api.logout()
-
-        # Persist alarm identity mappings
-        await entry.runtime_data.alarm_store.async_save()
 
         # Unregister services if this is the last loaded entry for this domain
         loaded_entries = hass.config_entries.async_loaded_entries(DOMAIN)

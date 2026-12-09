@@ -79,24 +79,40 @@ class RemiNightLight(RemiEntity, LightEntity):
 
     async def async_turn_on(self, **kwargs):
         """Turn on the light."""
-        # Get the brightness from kwargs, defaulting to 255
-        brightness = kwargs.get(ATTR_BRIGHTNESS, 255)
+        try:
+            # Get the brightness from kwargs, defaulting to 255
+            brightness = kwargs.get(ATTR_BRIGHTNESS, 255)
 
-        # Convert brightness from 0-255 to 0-100 for the API
-        api_brightness = min(int(brightness * 100 / 255), 100)
+            # Convert brightness from 0-255 to 0-100 for the API
+            api_brightness = min(int(brightness * 100 / 255), 100)
 
-        await self._api.set_brightness(self._device_id, api_brightness)
-        _LOGGER.debug(
-            "Set Night Light brightness to %d for %s", api_brightness, self.name
-        )
+            await self._api.set_brightness(self._device_id, api_brightness)
+            _LOGGER.debug(
+                "Set Night Light brightness to %d for %s", api_brightness, self.name
+            )
 
-        # Request immediate refresh from coordinator
-        await self.coordinator.async_request_refresh()
+            # Request immediate refresh from coordinator
+            await self.coordinator.async_request_refresh()
+        except Exception as e:
+            _LOGGER.error(
+                "Failed to turn on light for %s: %s",
+                self.name,
+                e,
+            )
+            raise
 
     async def async_turn_off(self, **_kwargs):
         """Turn off the light."""
-        await self._api.set_brightness(self._device_id, 0)
-        _LOGGER.debug("Turned off Night Light for %s", self.name)
+        try:
+            await self._api.set_brightness(self._device_id, 0)
+            _LOGGER.debug("Turned off Night Light for %s", self.name)
 
-        # Request immediate refresh from coordinator
-        await self.coordinator.async_request_refresh()
+            # Request immediate refresh from coordinator
+            await self.coordinator.async_request_refresh()
+        except Exception as e:
+            _LOGGER.error(
+                "Failed to turn off light for %s: %s",
+                self.name,
+                e,
+            )
+            raise

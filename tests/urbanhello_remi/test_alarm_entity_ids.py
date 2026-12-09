@@ -40,10 +40,8 @@ def api() -> MagicMock:
 def _build_entity(entity_class, coordinator: MagicMock, api: MagicMock):
     return entity_class(
         coordinator=coordinator,
+        device={"objectId": DEVICE_ID, "name": DEVICE_NAME},
         api=api,
-        device_id=DEVICE_ID,
-        device_name=DEVICE_NAME,
-        device_data={"objectId": DEVICE_ID, "name": DEVICE_NAME},
         alarm_object_id=ALARM_ID,
     )
 
@@ -101,10 +99,8 @@ def test_duplicate_alarm_names_keep_unique_ids_distinct(
     first = _build_entity(RemiAlarmSwitch, coordinator, api)
     second = RemiAlarmSwitch(
         coordinator=coordinator,
+        device={"objectId": DEVICE_ID, "name": DEVICE_NAME},
         api=api,
-        device_id=DEVICE_ID,
-        device_name=DEVICE_NAME,
-        device_data={"objectId": DEVICE_ID, "name": DEVICE_NAME},
         alarm_object_id=second_alarm_id,
     )
 

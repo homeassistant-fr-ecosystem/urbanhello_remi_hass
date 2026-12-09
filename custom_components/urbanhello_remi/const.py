@@ -87,10 +87,21 @@ def get_device_info(
     )
 
 
+def _count_alarm_slugs(alarms: dict[str, Any]) -> dict[str, int]:
+    """Count how many alarms share each slugified name."""
+    counts: dict[str, int] = {}
+    for data in alarms.values():
+        slug = slugify((data or {}).get("name") or "")
+        if slug:
+            counts[slug] = counts.get(slug, 0) + 1
+    return counts
+
+
 def build_alarm_key(
     alarm_object_id: str,
     alarm_name: str | None,
     alarms: dict[str, Any],
+    slug_counts: dict[str, int] | None = None,
 ) -> str:
     """Return a stable per-device key identifying an alarm.
 
@@ -102,17 +113,19 @@ def build_alarm_key(
     The alarm name is stable across those rotations, so it is preferred. The
     objectId is only kept as a fallback when the name is empty or shared by
     several alarms of the same device, which keeps unique_ids collision-free.
+
+    ``slug_counts`` (slug → number of alarms with that slug) avoids re-scanning
+    the whole alarm dict on every call; pass it when building keys for many
+    alarms at once to keep this O(n) instead of O(n²).
     """
     slug = slugify(alarm_name or "")
     if not slug:
         return alarm_object_id
 
-    same_name = [
-        object_id
-        for object_id, data in alarms.items()
-        if slugify((data or {}).get("name") or "") == slug
-    ]
-    if len(same_name) > 1:
+    if slug_counts is None:
+        slug_counts = _count_alarm_slugs(alarms)
+
+    if slug_counts.get(slug, 0) > 1:
         return f"{slug}_{alarm_object_id}"
     return slug
 
@@ -123,9 +136,10 @@ def build_alarm_unique_id(
     alarm_name: str | None,
     alarms: dict[str, Any],
     suffix: str,
+    slug_counts: dict[str, int] | None = None,
 ) -> str:
     """Return the unique_id of an alarm entity."""
-    key = build_alarm_key(alarm_object_id, alarm_name, alarms)
+    key = build_alarm_key(alarm_object_id, alarm_name, alarms, slug_counts)
     return f"{device_id}_alarm_{key}_{suffix}"
 
 
@@ -140,3 +154,63 @@ def build_alarm_suggested_object_id(
     normalization as the unique_id built by :func:`build_alarm_key`.
     """
     return f"{slugify(device_name)}_{slugify(alarm_name or 'alarm')}"
+
+
+def alarm_extra_state_attributes(
+    alarm_data: dict[str, Any], api: Any, alarm_object_id: str | None
+) -> dict[str, Any]:
+    """Build shared extra_state_attributes for alarm switch/time entities."""
+    attributes: dict[str, Any] = {}
+
+    alarm_name = alarm_data.get("name")
+    if alarm_name is not None:
+        attributes["name"] = alarm_name
+
+    if alarm_object_id is not None:
+        attributes["alarm_id"] = alarm_object_id
+
+    brightness = alarm_data.get("brightness")
+    if brightness is not None:
+        attributes["brightness"] = brightness
+
+    volume = alarm_data.get("volume")
+    if volume is not None:
+        attributes["volume"] = volume
+
+    # Resolve face name from face pointer
+    face_obj = alarm_data.get("face")
+    if isinstance(face_obj, dict) and face_obj.get("objectId"):
+        face_id = face_obj.get("objectId")
+        face_name = None
+        for name, fid in api.faces.items():
+            if fid == face_id:
+                face_name = name
+                break
+        if face_name:
+            attributes["face"] = face_name
+
+    lightnight = alarm_data.get("lightnight")
+    if lightnight is not None:
+        attributes["lightnight"] = lightnight
+
+    days = alarm_data.get("days")
+    if days is not None:
+        # Convert day indices to day names
+        day_names = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ]
+        selected_days = [day_names[i] for i in days if i < len(day_names)]
+        attributes["days"] = selected_days
+        attributes["days_indices"] = days
+
+    recurrence = alarm_data.get("recurrence")
+    if recurrence is not None:
+        attributes["recurrence"] = recurrence
+
+    return attributes
